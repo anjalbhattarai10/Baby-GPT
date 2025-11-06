@@ -1,0 +1,266 @@
+# @title TMDb Comedy Movies → Cleaned pretraining corpus (.txt)
+# @markdown Uses your TMDb **v3 API key** and writes: `corpus_tmdb_comedy_movies.txt`
+TMDB_API_KEY = "8c7cb5916130c92b175cb962d4b3264a"  # ← your v3 key
+
+# ---------------- Config ----------------
+LANGUAGE = "en-US"
+INCLUDE_ADULT = False
+TARGET_N = 2000                 # how many comedy movies to collect
+SORT_BY = "popularity.desc"     # alternatives: 'primary_release_date.desc', 'vote_count.desc', ...
+SLEEP_BETWEEN_REQ = 0.15        # polite pacing (sec)
+OUTFILE = "corpus_tmdb_comedy_movies.txt"
+TOP_CAST_N = 10
+APPEND = "credits,keywords,release_dates,external_ids,translations"
+
+# -------------- Imports ---------------
+import time, math, json, re, os, random, html
+import requests
+from datetime import datetime
+
+BASE = "https://api.themoviedb.org/3"
+AUTH_PARAMS = {"api_key": TMDB_API_KEY}
+HEADERS = {"Accept": "application/json"}
+
+# ----------- Text Cleaning (for HW1) -----------
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE  = re.compile(r"\s+")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0B-\x0C\x0E-\x1F]")
+
+def clean_text(s: str) -> str:
+    """Remove HTML tags, decode entities, strip control chars, normalize whitespace."""
+    if not s:
+        return ""
+    s = html.unescape(s)
+    s = _TAG_RE.sub(" ", s)          # drop any tags if present
+    s = _CTRL_RE.sub(" ", s)         # control chars
+    s = _WS_RE.sub(" ", s).strip()   # collapse whitespace
+    return s
+
+def safe_join(items, sep=", "):
+    return sep.join([clean_text(x) for x in (items or []) if clean_text(x)])
+
+# -------- Robust GET with retry/backoff --------
+def get_json(path: str, params: dict = None, max_retries: int = 6) -> dict:
+    params = (params or {}).copy()
+    params.update(AUTH_PARAMS)
+    url = f"{BASE}{path}"
+    backoff = 1.0
+    for _ in range(max_retries):
+        r = requests.get(url, params=params, headers=HEADERS, timeout=30)
+        if r.status_code == 429:
+            wait = float(r.headers.get("Retry-After") or backoff)
+            print(f"⚠️ 429 rate-limited. Sleeping {wait:.1f}s …")
+            time.sleep(wait); backoff = min(backoff*2, 30); continue
+        if 500 <= r.status_code < 600:
+            print(f"⚠️ Server {r.status_code}. Retry in {backoff:.1f}s …")
+            time.sleep(backoff); backoff = min(backoff*2, 30); continue
+        r.raise_for_status()
+        time.sleep(SLEEP_BETWEEN_REQ)
+        return r.json()
+    raise RuntimeError(f"Failed after {max_retries} retries: {url}")
+
+# -------- Lookup genre id for 'Comedy' --------
+def get_genre_id(name="Comedy", language=LANGUAGE) -> int:
+    data = get_json("/genre/movie/list", {"language": language})
+    for g in data.get("genres", []):
+        if g["name"].lower() == name.lower():
+            return g["id"]
+    # fallback to en-US
+    data = get_json("/genre/movie/list", {"language": "en-US"})
+    for g in data.get("genres", []):
+        if g["name"].lower() == name.lower():
+            return g["id"]
+    raise ValueError("Comedy genre not found")
+
+# -------- Discover comedy movie IDs (paged) --------
+def discover_comedy_ids(genre_id: int, target_n: int) -> list:
+    print("Discovering comedy movie IDs …")
+    ids = []
+    first = get_json("/discover/movie", {
+        "language": LANGUAGE,
+        "sort_by": SORT_BY,
+        "with_genres": genre_id,
+        "include_adult": str(INCLUDE_ADULT).lower(),
+        "page": 1
+    })
+    total_pages = min(first.get("total_pages", 1), 500)  # API hard cap
+    ids.extend([m["id"] for m in first.get("results", [])])
+
+    pages_needed = min(total_pages, math.ceil(target_n / 20))
+    for p in range(2, pages_needed + 1):
+        data = get_json("/discover/movie", {
+            "language": LANGUAGE,
+            "sort_by": SORT_BY,
+            "with_genres": genre_id,
+            "include_adult": str(INCLUDE_ADULT).lower(),
+            "page": p
+        })
+        ids.extend([m["id"] for m in data.get("results", [])])
+        if p % 25 == 0:
+            print(f"  … page {p}/{pages_needed} (IDs: {len(ids)})")
+
+    ids = list(dict.fromkeys(ids))[:target_n]  # de-dupe, trim
+    print(f"Collected {len(ids)} IDs.")
+    return ids
+
+# -------- Fetch a full movie record --------
+def fetch_movie(movie_id: int) -> dict:
+    params = {"language": LANGUAGE, "append_to_response": APPEND}
+    return get_json(f"/movie/{movie_id}", params)
+
+# -------- Extract helpers --------
+def listnames(objs, key="name"):
+    res, seen = [], set()
+    for o in objs or []:
+        v = clean_text(o.get(key))
+        if v and v not in seen:
+            res.append(v); seen.add(v)
+    return res
+
+def pick_people(credits: dict, dept: str, job_match=None, top_n=20):
+    job_match = job_match or []
+    names = []
+    for c in (credits or {}).get("crew", []):
+        if c.get("department") == dept or (job_match and c.get("job") in job_match):
+            nm = clean_text(c.get("name"))
+            if nm: names.append(nm)
+    if not names and dept == "Directing":  # fallback: explicit Director job
+        names = [clean_text(c["name"]) for c in (credits or {}).get("crew", []) if c.get("job") == "Director"]
+    # unique order-preserving
+    seen = set(); out = []
+    for n in names:
+        if n not in seen:
+            out.append(n); seen.add(n)
+    return out[:top_n]
+
+def top_cast(credits: dict, n=10):
+    out = []
+    for c in (credits or {}).get("cast", []):
+        nm = clean_text(c.get("name")); ch = clean_text(c.get("character"))
+        if nm:
+            out.append(f"{nm} as {ch}" if ch else nm)
+        if len(out) >= n: break
+    return out
+
+def get_certifications(release_dates: dict) -> dict:
+    certs = {}
+    for entry in (release_dates or {}).get("results", []):
+        code = entry.get("iso_3166_1")
+        for rel in entry.get("release_dates", []):
+            cert = clean_text(rel.get("certification"))
+            if cert:
+                certs[code] = cert
+                break
+    return certs
+
+# -------- Build one cleaned training document --------
+def doc_from_movie(m: dict) -> str:
+    title = clean_text(m.get("title") or m.get("original_title") or "")
+    year = clean_text((m.get("release_date") or "")[:4])
+    genres = safe_join(listnames(m.get("genres")))
+    companies = safe_join(listnames(m.get("production_companies")))
+    countries = safe_join([c.get("iso_3166_1","") for c in (m.get("production_countries") or []) if c.get("iso_3166_1")])
+    langs = safe_join([l.get("english_name","") for l in (m.get("spoken_languages") or []) if l.get("english_name")])
+    keywords = safe_join([k.get("name","") for k in (m.get("keywords") or {}).get("keywords", [])])
+    directors = safe_join(pick_people(m.get("credits"), "Directing"))
+    writers = safe_join(pick_people(m.get("credits"), "Writing", job_match=["Writer","Screenplay","Story"]))
+    cast_txt = safe_join(top_cast(m.get("credits"), TOP_CAST_N))
+    certs = get_certifications(m.get("release_dates"))
+    cert_txt = safe_join([f"{k}:{v}" for k, v in certs.items()])
+    tran_langs = safe_join([t.get("english_name","") for t in (m.get("translations") or {}).get("translations", []) if t.get("english_name")])
+
+    # Short natural-language summary (cleaned)
+    bits = []
+    if year: bits.append(f"Released in {year}")
+    bits.append(f"{title} is a {(genres or 'Comedy').lower()} film")
+    if directors: bits.append(f"directed by {directors}")
+    if cast_txt:
+        main_cast = cast_txt.split(", ")[:3]
+        bits.append(f"starring {', '.join(main_cast)}")
+    summary = clean_text(". ".join(bits) + ".")
+
+    overview = clean_text(m.get("overview") or "")
+    tagline  = clean_text(m.get("tagline") or "")
+
+    lines = []
+    lines.append("<<<DOCUMENT_START>>>")
+    lines.append("TYPE: movie")
+    lines.append(f"TITLE: {title}")
+    lines.append(f"ORIGINAL_TITLE: {clean_text(m.get('original_title',''))}")
+    lines.append(f"YEAR: {year}")
+    lines.append(f"RELEASE_DATE: {clean_text(m.get('release_date',''))}")
+    lines.append(f"TMDB_ID: {m.get('id','')}")
+    lines.append(f"IMDB_ID: {(m.get('external_ids') or {}).get('imdb_id','')}")
+    lines.append(f"TAGLINE: {tagline}")
+    lines.append(f"OVERVIEW: {overview}")
+    lines.append(f"GENRES: {genres}")
+    lines.append(f"STATUS: {clean_text(m.get('status',''))}")
+    lines.append(f"RUNTIME_MIN: {m.get('runtime','')}")
+    lines.append(f"SPOKEN_LANGUAGES: {langs}")
+    lines.append(f"ORIGINAL_LANGUAGE: {clean_text(m.get('original_language',''))}")
+    lines.append(f"PRODUCTION_COUNTRIES: {countries}")
+    lines.append(f"PRODUCTION_COMPANIES: {companies}")
+    lines.append(f"BUDGET_USD: {m.get('budget','')}")
+    lines.append(f"REVENUE_USD: {m.get('revenue','')}")
+    lines.append(f"VOTE_AVERAGE: {m.get('vote_average','')}")
+    lines.append(f"VOTE_COUNT: {m.get('vote_count','')}")
+    lines.append(f"POPULARITY: {m.get('popularity','')}")
+    lines.append(f"HOMEPAGE: {clean_text(m.get('homepage',''))}")
+    lines.append(f"BELONGS_TO_COLLECTION: {clean_text((m.get('belongs_to_collection') or {}).get('name',''))}")
+    lines.append(f"CERTIFICATIONS: {cert_txt}")
+    lines.append(f"KEYWORDS: {keywords}")
+    lines.append(f"DIRECTORS: {directors}")
+    lines.append(f"WRITERS: {writers}")
+    lines.append(f"TOP_CAST: {cast_txt}")
+    lines.append(f"TRANSLATIONS: {tran_langs}")
+    lines.append(f"SOURCE: https://www.themoviedb.org/movie/{m.get('id')}")
+    lines.append("ATTRIBUTION: This product uses the TMDb API but is not endorsed or certified by TMDb.")
+    lines.append("<<<TEXT>>>")
+    # Keep TEXT block fully cleaned and compact
+    body_parts = [summary]
+    if tagline:  body_parts.append(tagline)
+    if overview: body_parts.append(overview)
+    lines.append(" ".join([p for p in body_parts if p]))
+    lines.append("<<<DOCUMENT_END>>>")
+    return "\n".join(lines)
+
+# ------------------------- MAIN -------------------------
+def main():
+    # 1) Genre id
+    gid = get_genre_id("Comedy", language=LANGUAGE)
+    print(f"Comedy genre id: {gid}")
+
+    # 2) Discover movie IDs up to TARGET_N
+    ids = discover_comedy_ids(gid, TARGET_N)
+
+    # 3) Fetch, clean, and write
+    docs = []
+    for i, mid in enumerate(ids, 1):
+        try:
+            m = fetch_movie(mid)
+            docs.append(doc_from_movie(m))
+        except Exception as e:
+            print(f" ! Skipping {mid}: {e}")
+        if i % 50 == 0:
+            print(f"  … {i}/{len(ids)} processed")
+
+    header = (
+        f"# TMDb Comedy Movies Corpus (cleaned)\n"
+        f"# Generated: {datetime.utcnow().isoformat()}Z\n"
+        f"# Language: {LANGUAGE} | include_adult={INCLUDE_ADULT}\n"
+        f"# Collected via TMDb API (discover + details with append_to_response={APPEND})\n"
+        f"# Attribution: This product uses the TMDb API but is not endorsed or certified by TMDb.\n\n"
+    )
+    with open(OUTFILE, "w", encoding="utf-8") as f:
+        f.write(header + "\n\n".join(docs))
+
+    print(f"\n✅ Wrote {len(docs)} movie docs to {OUTFILE}")
+    # 4) Trigger download in Colab
+    try:
+        from google.colab import files
+        files.download(OUTFILE)
+    except Exception:
+        print("If download prompt didn't appear, run:")
+        print("from google.colab import files; files.download('"+OUTFILE+"')")
+
+main()
